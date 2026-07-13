@@ -1,0 +1,5 @@
+polydata.db
+fetch.log
+__pycache__/
+*.pyc
+.lstm/

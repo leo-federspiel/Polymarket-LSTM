@@ -1,5 +1,12 @@
 polydata.db
+polydata.db-shm
+polydata.db-wal
 fetch.log
 __pycache__/
 *.pyc
 .lstm/
+.DS_Store
+*.pt
+training_current.json
+dashboard.html
+backtest_results.json

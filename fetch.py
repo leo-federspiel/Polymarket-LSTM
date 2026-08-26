@@ -15,16 +15,25 @@ SYNC_INTERVAL_SECONDS = 3600  # matches the hourly price fidelity used below
 
 
 def init_db():
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, timeout=30)
+    # WAL lets data_prep.py / predict.py read concurrently while this
+    # process writes, instead of hitting "database is locked" on every
+    # commit - persists in the db file, so this only matters once
+    conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS markets (
             id TEXT PRIMARY KEY,
             question TEXT,
             end_date TEXT,
+            start_date TEXT,
             resolved INTEGER DEFAULT 0,
             updated_at TEXT
         )
     """)
+    # migrate DBs created before start_date was tracked
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(markets)")}
+    if "start_date" not in cols:
+        conn.execute("ALTER TABLE markets ADD COLUMN start_date TEXT")
     # One row per outcome, not per market, so markets with more than two
     # outcomes (or "NO"/"YES"-less categorical markets) are represented correctly.
     conn.execute("""
@@ -88,6 +97,9 @@ def sync_markets(conn):
             raise
         if not data:
             break
+
+        page_new_markets = 0
+        page_new_outcomes = 0
         for m in data:
             token_ids = json.loads(m.get("clobTokenIds") or "[]")
             outcome_labels = json.loads(m.get("outcomes") or "[]")
@@ -95,15 +107,23 @@ def sync_markets(conn):
                 continue
 
             cur = conn.execute("""
-                INSERT OR IGNORE INTO markets (id, question, end_date, updated_at)
-                VALUES (?, ?, ?, ?)
+                INSERT OR IGNORE INTO markets (id, question, end_date, start_date, updated_at)
+                VALUES (?, ?, ?, ?, ?)
             """, (
                 m["id"],
                 m.get("question", ""),
                 m.get("endDate", ""),
+                m.get("startDate", ""),
                 datetime.now(timezone.utc).isoformat()
             ))
-            new_markets += cur.rowcount
+            page_new_markets += cur.rowcount
+            if cur.rowcount == 0:
+                # already tracking this market from before start_date was added -
+                # backfill it now that we've seen this market again
+                conn.execute(
+                    "UPDATE markets SET start_date = ? WHERE id = ? AND (start_date IS NULL OR start_date = '')",
+                    (m.get("startDate", ""), m["id"])
+                )
 
             for i, token_id in enumerate(token_ids):
                 label = outcome_labels[i] if i < len(outcome_labels) else str(i)
@@ -111,9 +131,19 @@ def sync_markets(conn):
                     INSERT OR IGNORE INTO outcomes (token_id, market_id, outcome_label)
                     VALUES (?, ?, ?)
                 """, (token_id, m["id"], label))
-                new_outcomes += cur.rowcount
+                page_new_outcomes += cur.rowcount
+
+        new_markets += page_new_markets
+        new_outcomes += page_new_outcomes
         conn.commit()
+
         if len(data) < 100:
+            break
+        # markets are walked newest-first (order=id, descending, and ids are
+        # assigned sequentially) - once a full page has nothing new, every
+        # older page has already been synced too, so there's no need to
+        # re-walk the entire catalog every cycle
+        if offset > 0 and page_new_markets == 0 and page_new_outcomes == 0:
             break
         offset += 100
         time.sleep(0.5)
@@ -210,8 +240,11 @@ def run():
         cycle_start = time.monotonic()
 
         # each step runs independently so a failure in one (e.g. sync_prices
-        # hitting a bad token) doesn't skip the others for this cycle
-        for step in (sync_markets, mark_resolved, sync_prices):
+        # hitting a bad token) doesn't skip the others for this cycle.
+        # sync_prices runs before mark_resolved so a market that resolves
+        # mid-cycle still gets its final pre-resolution prices fetched
+        # (sync_prices only pulls tokens still marked unresolved)
+        for step in (sync_markets, sync_prices, mark_resolved):
             try:
                 step(conn)
             except Exception as e:

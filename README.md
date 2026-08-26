@@ -45,7 +45,7 @@ python training.py
 
 # 3. Score outcomes with the trained model
 python predict.py <market_id>
-
+```
 ## Notes
 
 - The outcome probabilities don't sum to 1. Each outcome is scored independently,
